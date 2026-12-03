@@ -1,0 +1,337 @@
+/* 宿主只占据控制器计算出的侧栏区域；收起时透明区域允许点击正文。 */
+:host {
+  all: initial;
+  position: fixed !important;
+  /* 保留页面弹窗、菜单的上层空间，正文内的普通滚动元素位于面板下方。 */
+  z-index: 10 !important;
+  display: block;
+  box-sizing: border-box;
+  inset: var(--ro-top, 56px) var(--ro-right, 0px) var(--ro-bottom, 0px) auto !important;
+  width: min(280px, 100vw);
+  pointer-events: none !important;
+  isolation: isolate;
+  direction: ltr;
+  writing-mode: horizontal-tb;
+  color-scheme: light;
+  --surface: #f5f6f8;
+  --raised: #ffffff;
+  --text: #30343a;
+  --muted: #646974;
+  --marker: #80848d;
+  --guide: #dfe2e8;
+  --line: #d9dde4;
+  --hover: #f1f2f5;
+  --button-hover: #e6e8ed;
+  --selected: #dfe9f8;
+  --focus: #476f9e;
+  --shadow: rgba(31, 40, 58, .14);
+}
+
+:host([data-dark]) {
+  color-scheme: dark;
+  --surface: #2b2d30;
+  --raised: #333539;
+  --text: #e1e3e8;
+  --muted: #acafb7;
+  --marker: #92959e;
+  --guide: #45474b;
+  --line: #42454a;
+  --hover: #393b40;
+  --button-hover: #42454a;
+  --selected: #374251;
+  --focus: #9abce8;
+  --shadow: rgba(0, 0, 0, .28);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+.frame {
+  position: relative;
+  height: 100%;
+  color: var(--text);
+  font: 400 12px/1.45 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.panel {
+  position: relative;
+  container-type: size;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  pointer-events: auto;
+  background: var(--surface);
+  border-inline-start: 1px solid var(--line);
+}
+
+:host([data-narrow]) .panel {
+  box-shadow: -5px 5px 22px var(--shadow);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+/* 横向工作区直接分配两栏宽度。宿主占用自身的 width，聊天栏使用剩余空间；
+   在通过整个文档滚动的旧版页面上，sticky 使面板仍停在可视区内。 */
+:host([data-flow-dock]) {
+  position: sticky !important;
+  inset: 0 auto auto !important;
+  flex: 0 0 auto !important;
+  align-self: flex-start !important;
+  min-width: 0 !important;
+  height: 100dvh !important;
+  max-height: 100% !important;
+  margin: 0 !important;
+}
+
+:host([data-site-modal]) { visibility: hidden !important; }
+
+/* 与树的首级缩进对齐，整个纵向边缘都可命中；焦点线同时指示键盘操作位置。 */
+.resize-handle {
+  position: absolute;
+  z-index: 1;
+  inset: 0 auto 0 0;
+  width: 8px;
+  outline: none;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+.resize-handle::after {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2px;
+  content: "";
+}
+.resize-handle:is(:hover, :focus-visible, [data-dragging])::after { background: var(--focus); }
+.resize-handle[aria-disabled="true"] { pointer-events: none; }
+
+header {
+  min-height: 43px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 0 8px 0 13px;
+  border-block-end: 1px solid var(--line);
+  user-select: none;
+}
+
+h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+svg { display: block; width: 16px; height: 16px; flex: none; }
+button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  margin: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--text);
+  background: transparent;
+  cursor: pointer;
+}
+
+.depth, .panel-toggle {
+  height: 27px;
+  border-radius: 4px;
+  color: var(--muted);
+}
+.depth-picker { position: relative; display: flex; }
+.depth { padding-inline: 6px 3px; gap: 2px; }
+.depth svg { width: 13px; height: 13px; }
+.panel-toggle { width: 27px; }
+.panel-toggle:hover, .depth:hover, .depth[aria-expanded="true"] { background: var(--button-hover); color: var(--text); }
+button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
+.menu {
+  position: absolute;
+  z-index: 2;
+  min-width: 124px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  box-shadow: 0 4px 15px var(--shadow);
+}
+/* 菜单右上角贴着按钮右下角。高度按整个面板限制，较矮的浮层内仍可滚动选项。 */
+#depth-menu {
+  inset: 100% 0 auto auto;
+  max-height: calc(100cqh - 43px);
+}
+.menu button {
+  position: relative;
+  display: flex;
+  justify-content: flex-start;
+  width: 100%;
+  height: 29px;
+  padding-inline: 24px 10px;
+  border-radius: 3px;
+  white-space: nowrap;
+}
+.menu button[aria-checked="true"]::before {
+  position: absolute;
+  left: 8px;
+  width: 5px;
+  height: 8px;
+  content: "";
+  border: solid var(--text);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+.menu button:hover, .menu button:focus-visible { background: var(--button-hover); }
+
+.round-picker {
+  flex: none;
+  height: 38px;
+  padding: 4px 7px 5px 9px;
+  border-block-end: 1px solid var(--line);
+}
+.round-selector {
+  width: 100%;
+  height: 28px;
+  gap: 5px;
+  padding-inline: 5px;
+  border-radius: 4px;
+}
+.round-selector:hover, .round-selector[aria-expanded="true"] { background: var(--button-hover); }
+.round-selector svg { width: 13px; height: 13px; color: var(--muted); }
+.round-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.round-status { flex: none; color: var(--muted); font-size: 11px; }
+.round-menu {
+  inset: 77px 7px auto 9px;
+  min-width: 0;
+  max-height: min(320px, calc(100% - 82px));
+  overflow-x: hidden;
+  outline: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.round-menu button { gap: 6px; }
+.round-menu button:disabled { color: var(--muted); background: transparent; cursor: default; }
+.round-menu:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+
+.body {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+  padding: 5px 7px;
+}
+.empty {
+  margin: 21px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+  text-align: center;
+}
+
+.row {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  height: 28px;
+  padding-inline-end: 8px;
+  outline: 0;
+  cursor: pointer;
+  user-select: none;
+}
+.guides {
+  flex: none;
+  pointer-events: none;
+  /* 每一条实际祖先路径都有一条连续的 1px 竖线；离开该子树时随列终止。 */
+  background: repeating-linear-gradient(90deg, transparent 0 7.5px, var(--guide) 7.5px 8.5px, transparent 8.5px 16px);
+}
+.marker {
+  display: grid;
+  width: 16px;
+  flex: none;
+  place-items: center;
+  color: var(--marker);
+}
+.leaf::before { width: 4px; height: 4px; border-radius: 50%; background: currentColor; content: ""; }
+.branch::before {
+  width: 0;
+  height: 0;
+  border-top: 3px solid transparent;
+  border-bottom: 3px solid transparent;
+  border-left: 4px solid currentColor;
+  content: "";
+}
+.row[aria-expanded="true"] .branch::before { transform: rotate(90deg); }
+.branch:hover::before { scale: 1.35; }
+.label {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 3px;
+  overflow: hidden;
+  border-radius: 4px;
+  line-height: 28px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  unicode-bidi: plaintext;
+}
+.row:hover .label { background-color: var(--hover); }
+.row[aria-current="location"] .label { background: var(--selected); }
+.row:focus-visible .label { outline: 1px solid var(--focus); outline-offset: -1px; }
+
+.launcher { pointer-events: auto; }
+:host(:not([data-toolbar-launcher])) .launcher {
+  position: absolute;
+  top: 8px;
+  right: 0;
+  border: 1px solid var(--line);
+  border-right: 0;
+  border-radius: 6px 0 0 6px;
+  box-shadow: 0 1px 5px var(--shadow);
+  background: var(--surface);
+}
+:host(:not([data-toolbar-launcher])) .launcher:hover { background: var(--button-hover); }
+:host([data-narrow]:not([data-toolbar-launcher])) .launcher { border: 1px solid var(--line); border-radius: 6px; }
+
+/* 顶栏模式使用与分享按钮并排的自然宽度，原本固定到视口的侧栏尺寸仅在面板和边缘入口中生效。 */
+:host([data-toolbar-launcher]) {
+  position: static !important;
+  inset: auto !important;
+  z-index: auto !important;
+  display: inline-flex;
+  align-self: center !important;
+  flex: 0 0 auto !important;
+  width: max-content !important;
+  height: auto !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  vertical-align: middle;
+}
+:host([data-toolbar-launcher]) .frame { display: inline-flex; height: auto; }
+@media (forced-colors: active) {
+  .panel-toggle { color: ButtonText; }
+  .resize-handle:is(:hover, :focus-visible, [data-dragging])::after { border-left: 2px solid Highlight; }
+  .row[aria-current="location"] .label { outline: 1px solid Highlight; }
+  .guides { border-inline-end: 1px solid GrayText; }
+  .leaf::before { border: 1px solid CanvasText; }
+}

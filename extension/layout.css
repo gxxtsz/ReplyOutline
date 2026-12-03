@@ -1,0 +1,27 @@
+/* 这些长度只供所在元素使用。注册为不继承的属性，拖动时不会把宽度变量传遍每一条消息。 */
+@property --reply-outline-gap { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --reply-outline-cap { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --reply-outline-margin { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --reply-outline-fixed-left { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --reply-outline-fixed-width { syntax: "<length>"; inherits: false; initial-value: 0px; }
+
+/* flex 项的自动最小宽可能来自回答中的长代码或表格，允许聊天列收缩到剩余宽度。 */
+[data-reply-outline-flex-lane] { min-width: 0 !important; }
+
+/* cap 是停靠前的可用宽度，手势中只需要变更 gap。 */
+[data-reply-outline-dock], [data-reply-outline-composer-dock] {
+  box-sizing: border-box !important;
+  min-width: 0 !important;
+  max-width: calc(min(100%, var(--reply-outline-cap)) - var(--reply-outline-gap)) !important;
+  margin-right: calc(var(--reply-outline-margin, 0px) + var(--reply-outline-gap)) !important;
+}
+
+/* 独立固定到视口的页头、输入栏不会随正常文档流收窄，单独校准其横向边界。 */
+[data-reply-outline-fixed] {
+  box-sizing: border-box !important;
+  left: var(--reply-outline-fixed-left) !important;
+  right: auto !important;
+  width: var(--reply-outline-fixed-width) !important;
+  min-width: 0 !important;
+  max-width: var(--reply-outline-fixed-width) !important;
+}

@@ -1,0 +1,18 @@
+{
+  "name": "reply-outline",
+  "version": "1.0.0",
+  "private": true,
+  "description": "在 ChatGPT 对话中显示当前回答的分级大纲。",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test tests/extension.test.mjs",
+    "test:chrome": "node --env-file=tests/chrome.env --test tests/extension.test.mjs",
+    "test:edge": "node --env-file=tests/edge.env --test tests/extension.test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "playwright": "1.65.1"
+  }
+}

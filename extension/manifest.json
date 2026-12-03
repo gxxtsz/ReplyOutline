@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "ReplyOutline · 回答大纲",
+  "homepage_url": "https://github.com/gxxtsz/ReplyOutline",
+  "version": "1.0.0",
+  "description": "在 ChatGPT 右侧按层级显示正在阅读的回答大纲，点击标题定位，随阅读同步高亮。",
+  "permissions": ["storage"],
+  "content_scripts": [{
+    "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
+    "css": ["layout.css"],
+    "js": ["page.js", "panel.js", "layout.js", "content.js"],
+    "run_at": "document_idle"
+  }],
+  "web_accessible_resources": [{
+    "resources": ["panel.css"],
+    "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"]
+  }]
+}
