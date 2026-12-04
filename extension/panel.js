@@ -19,7 +19,7 @@
    * 设置接口传入布局、问答轮次及标题树。面板只保留浏览状态，从不改写回答正文。
    * @param {object} callbacks 接收用户操作的控制器回调。
    * @param {(depth:number)=>void} callbacks.onDepth 用户应用预设时触发，0 表示所有层，
-   *   1～6 表示标题树的可见层数。重复选当前值也触发，以便重置手动折叠。
+   *   1～6 表示标题树的默认可见层数。重复选当前值也触发，以便重置手动和临时展开。
    * @param {(collapsed:boolean)=>void} callbacks.onCollapsed 请求展开或收起；最终状态由 setLayout 回传。
    * @param {(heading:HTMLElement)=>void} callbacks.onJump 点击标题或按回车时，传入回答中的原始标题元素。
    * @param {(answer:HTMLElement)=>void} callbacks.onSelectRound 用户选择已有回答的一轮时，
@@ -100,6 +100,10 @@
     let roots = [];
     let depth = 2;
     let active = null;
+    let followingReading = false;
+    let pausedAt = null;
+    let readingVisit = {};
+    let readingBranches = new Set();
     let markedRow = null;
     let focusedRow = null;
     let rows = new Map();
@@ -195,11 +199,18 @@
       }, listener);
     }
 
-    function applyDepth(value) {
+    function resetDepth(value) {
       depth = value;
       states = new WeakMap();
-      state = currentState();
+      followingReading = false;
+      pausedAt = active;
+      readingVisit = {};
       setDepthText();
+    }
+
+    function applyDepth(value) {
+      resetDepth(value);
+      state = currentState();
       render();
     }
 
@@ -524,20 +535,40 @@
 
     function toggle(row) {
       if (!row?.node.children.length) return;
-      const expanded = !row.expanded;
-      state.byElement.set(row.node.element, expanded);
-      state.byPath.set(row.path, expanded);
+      // 用阅读访问标记区分「刚刚折叠」和更早保存的手动偏好。滚回同一个标题时，
+      // 它已经是一次新的访问，可以临时展开，离开后仍恢复这项偏好。
+      const manual = {expanded: !row.expanded, visit: readingVisit};
+      state.byElement.set(row.node.element, manual);
+      state.byPath.set(row.path, manual);
       render();
     }
 
-    function createRow(row, groupSize, index) {
+    function getReadingBranches() {
+      const expanded = new Set();
+      if (!followingReading) return expanded;
+      const path = [];
+      for (let row = rows.get(active); row; row = row.parent) path.push(row);
+      for (const row of path.reverse()) {
+        if (!row.node.children.length) continue;
+        if (row.manual?.expanded === false && row.manual.visit === readingVisit) break;
+        if (!row.baseExpanded) expanded.add(row.node.element);
+      }
+      return expanded;
+    }
+
+    function readingBranchesChanged() {
+      const next = getReadingBranches();
+      return next.size !== readingBranches.size || [...next].some(element => !readingBranches.has(element));
+    }
+
+    function createRow(row) {
       const dom = document.createElement('div');
       dom.className = 'row';
       dom.setAttribute('role', 'treeitem');
       dom.setAttribute('aria-label', row.node.label);
       dom.setAttribute('aria-level', String(row.level));
-      dom.setAttribute('aria-posinset', String(index + 1));
-      dom.setAttribute('aria-setsize', String(groupSize));
+      dom.setAttribute('aria-posinset', String(row.siblingIndex + 1));
+      dom.setAttribute('aria-setsize', String(row.groupSize));
       dom.tabIndex = -1;
       const guides = document.createElement('span');
       guides.className = 'guides';
@@ -560,39 +591,50 @@
       return dom;
     }
 
-    // 标题重绘或流式替换时，优先按正文元素识别分支；元素被重建后再匹配
-    // 父路径、标题及同名序号。路径只保存在当前答复的内存中。
-    function render(restoreScroll = body.scrollTop) {
-      const hadFocus = tree.contains(shadow.activeElement);
-      const previousMarker = markedRow?.node.element;
-      const fragment = document.createDocumentFragment();
-      rows = new Map();
-      visibleRows = [];
-      markedRow = null;
-      focusedRow = null;
-      let fallbackFocus;
-      function visit(siblings, parent, shown) {
+    // 流式替换时，按父路径、标题及同名序号识别被原位重建的节点。
+    function indexRows(nodes) {
+      const indexed = new Map();
+      function visit(siblings, parent) {
         const seen = new Map();
-        siblings.forEach((node, index) => {
+        siblings.forEach((node, siblingIndex) => {
           const occurrence = (seen.get(node.label) ?? 0) + 1;
           seen.set(node.label, occurrence);
           const path = (parent?.path ?? '') + JSON.stringify([node.label, occurrence]);
           const level = (parent?.level ?? 0) + 1;
-          const expanded = state.byElement.get(node.element) ?? state.byPath.get(path) ?? (depth === 0 || level < depth);
-          const row = {node, parent, level, path, expanded, dom: null, position: -1};
-          rows.set(node.element, row);
-          if (path === state.focusPath) fallbackFocus = row;
-          if (shown) {
-            row.dom = createRow(row, siblings.length, index);
-            row.position = visibleRows.length;
-            row.dom.dataset.index = String(row.position);
-            visibleRows.push(row);
-            fragment.append(row.dom);
-          }
-          visit(node.children, row, shown && expanded);
+          const row = {node, parent, level, path, siblingIndex, groupSize: siblings.length};
+          indexed.set(node.element, row);
+          visit(node.children, row);
         });
       }
-      visit(roots, null, true);
+      visit(nodes, null);
+      return indexed;
+    }
+
+    function render(restoreScroll = body.scrollTop) {
+      const hadFocus = tree.contains(shadow.activeElement);
+      const previousMarker = markedRow?.node.element;
+      const fragment = document.createDocumentFragment();
+      visibleRows = [];
+      markedRow = null;
+      focusedRow = null;
+      let fallbackFocus;
+      for (const row of rows.values()) {
+        row.dom = null;
+        row.manual = state.byElement.get(row.node.element) ?? state.byPath.get(row.path);
+        row.baseExpanded = row.manual?.expanded ?? (depth === 0 || row.level < depth);
+        if (row.path === state.focusPath) fallbackFocus = row;
+      }
+      readingBranches = getReadingBranches();
+      // 父行先于子行插入，只有父行可见且展开时才生成子行的 DOM。
+      for (const row of rows.values()) {
+        row.expanded = row.baseExpanded || readingBranches.has(row.node.element);
+        if (row.parent && (!row.parent.dom || !row.parent.expanded)) continue;
+        row.dom = createRow(row);
+        row.position = visibleRows.length;
+        row.dom.dataset.index = String(row.position);
+        visibleRows.push(row);
+        fragment.append(row.dom);
+      }
       tree.replaceChildren(fragment);
       empty.hidden = roots.length > 0;
       empty.textContent = empty.hidden ? '' : answer ? '这条回答没有标题' : '等待回答';
@@ -692,30 +734,48 @@
     }
 
     /**
-     * 更新当前回答的标题树、深度预设及正文阅读位置。roots 是按层级组织的只读
-     * 快照；每个节点含原始标题 element、纯文本 label、树深 level 和 children。
-     * 可见层级按树深计算，允许首标题为 H2 或跳过 HTML 级别。仅 active 改变时，
-     * 只转移当前行样式；当前标题被折叠时标记最近的可见祖先，保持读者的折叠选择。
-     * @param {{answer:HTMLElement|null, roots:object[], depth:number, active:HTMLElement|null}} snapshot
-     *   answer 用于隔离不同回答的展开、滚动与键盘位置，null 表示页面暂无回答。
+     * 同步当前回答、标题树和正文阅读位置。开始跟随后，临时展开当前标题及其祖先，
+     * 同一标题内保留刚做出的手动折叠。临时展开路径变化时才需要为阅读位置重绘树。
+     * @param {object} snapshot 控制器在当前阅读帧生成的大纲快照。
+     * @param {HTMLElement|null} snapshot.answer 回答元素，隔离手动展开、滚动和键盘位置。暂无回答时为 null。
+     * @param {object[]} snapshot.roots 只读标题树，节点含原始元素 element、文本 label、树深 level 和 children。
+     * @param {number} snapshot.depth 层级预设。0 表示所有层，1～6 按实际树深计算，允许跳过 HTML 标题级别。
+     * @param {HTMLElement|null} snapshot.active 当前阅读的原始标题元素。暂无标题时为 null。
+     * @param {boolean} snapshot.navigated 本次更新包含正文滚动或成功的大纲跳转。用于开始跟随，
+     *   首次加载和普通页面刷新只同步高亮。重设层级后，需导航到另一个标题才恢复跟随。
      */
     function setOutline(snapshot) {
       const nextDepth = Number.isInteger(snapshot.depth) && snapshot.depth >= 0 && snapshot.depth <= 6 ? snapshot.depth : 2;
       const changedAnswer = answer !== snapshot.answer;
       const changedRoots = roots !== snapshot.roots;
       const changedDepth = depth !== nextDepth;
+      const previousPath = changedRoots && rows.get(active)?.path;
+      if (changedRoots) rows = indexRows(snapshot.roots);
+      // 原位替换的标题仍属于同一次阅读，保留这次手动折叠和层级预设暂停的位置。
+      const replacedActive = !changedAnswer && previousPath && !active.isConnected
+        && previousPath === rows.get(snapshot.active)?.path;
+      const changedActive = changedAnswer || (active !== snapshot.active && !replacedActive);
+      const wasFollowing = followingReading;
       if (changedAnswer) state.scrollTop = body.scrollTop;
+      if (changedDepth) resetDepth(nextDepth);
+      else if (changedActive) readingVisit = {};
+      if (replacedActive && pausedAt === active) pausedAt = snapshot.active;
       answer = snapshot.answer;
       active = snapshot.active;
       roots = snapshot.roots;
-      if (changedDepth) {
-        depth = nextDepth;
-        states = new WeakMap();
-        setDepthText();
+      if (!active) {
+        followingReading = false;
+        pausedAt = null;
+      } else if (!changedDepth && snapshot.navigated && active !== pausedAt) {
+        followingReading = true;
+        pausedAt = null;
       }
       if (changedDepth || changedAnswer) state = currentState();
-      if (changedAnswer || changedRoots || changedDepth) render(changedAnswer ? state.scrollTop : body.scrollTop);
-      else markActive();
+      const changedTree = changedAnswer || changedRoots || changedDepth;
+      const changedBranches = !changedTree && (changedActive || followingReading !== wasFollowing) && readingBranchesChanged();
+      if (changedTree || changedBranches) {
+        render(changedAnswer ? state.scrollTop : body.scrollTop);
+      } else markActive();
     }
 
     /** 卸载内容脚本时调用。断开菜单及页面监听，移除整个宿主；重复调用安全。 */

@@ -594,7 +594,116 @@ for (const scroll of ['inner','document']) {
     await expect(current(page)).toHaveAttribute('aria-label','消息传递');
     await expect(row(page,'扩展的工作原理')).toHaveCount(0);
     await page.locator('#first-title').evaluate(el => el.scrollIntoView());
+    await expect(current(page)).toHaveAttribute('aria-label','扩展的工作原理');
+    await expect(row(page,'扩展的工作原理')).toHaveAttribute('aria-expanded','true');
+    await page.locator('#repeat-1').evaluate(el => el.scrollIntoView());
     await expect(row(page,'扩展的工作原理')).toHaveAttribute('aria-expanded','false');
+  });
+
+  test(`滚动时临时展开当前标题及祖先，保留手动折叠与层级预设（${scroll} 滚动）`, async t => {
+    const chapter = (level, id, name) => `<section class="chapter"><h${level} id="${id}">${name}</h${level}></section>`;
+    const answers = `${question('怎样定位章节？')}
+      <article data-turn="assistant"><div class="markdown">
+        ${chapter(2, 'follow-root', '工作原理')}
+        ${chapter(3, 'follow-child', '事件监听')}
+        ${chapter(4, 'follow-deep', '滚动事件')}
+        ${chapter(5, 'follow-leaf', '读取位置')}
+        ${chapter(2, 'follow-other', '附录')}
+        ${chapter(3, 'follow-other-child', '兼容性')}
+      </div></article>
+      ${question('还有其他入口吗？')}
+      <article data-turn="assistant"><div class="markdown">
+        ${chapter(2, 'follow-second', '其他入口')}
+        ${chapter(3, 'follow-second-child', '键盘操作')}
+      </div></article>`;
+    const page = await openChat(t, {scroll, answers});
+    const goTo = id => page.locator('#' + id).evaluate(el => el.scrollIntoView());
+    const highlight = name => expect(current(page)).toHaveAttribute('aria-label', name);
+    const root = row(page, '工作原理');
+    const child = row(page, '事件监听');
+    const deep = row(page, '滚动事件');
+    const leaf = row(page, '读取位置');
+    const other = row(page, '附录');
+
+    // 移动正文并等待滚动帧，让“仍然收起”的断言在滚动处理后执行。
+    async function nudgeWithinHeading() {
+      const distance = await page.evaluate(async scroll => {
+        const scroller = scroll === 'inner' ? document.querySelector('main') : document.scrollingElement;
+        const top = scroller.scrollTop;
+        scroller.scrollBy({top: 24, behavior: 'instant'});
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return scroller.scrollTop - top;
+      }, scroll);
+      assert.equal(distance, 24);
+    }
+
+    // 模拟流式正文重新挂载标题，等大纲替换旧行后再检查状态。
+    async function replaceDeepHeading(visibleRow) {
+      const oldRow = await visibleRow.elementHandle();
+      await page.locator('#follow-deep').evaluate(heading => heading.replaceWith(heading.cloneNode(true)));
+      await expect.poll(() => oldRow.evaluate(el => el.isConnected)).toBe(false);
+      await oldRow.dispose();
+    }
+
+    await highlight('工作原理');
+    await expect(deep).toHaveCount(0);
+    await child.getByTestId('label').click();
+    await highlight('事件监听');
+    await expect(deep).toBeVisible();
+
+    await depth(page, 1);
+    await expect(child).toHaveCount(0);
+    await nudgeWithinHeading();
+    await highlight('工作原理');
+    await expect(child).toHaveCount(0);
+
+    await goTo('follow-deep');
+    await highlight('滚动事件');
+    for (const branch of [root, child, deep]) await expect(branch).toHaveAttribute('aria-expanded', 'true');
+    await expect(leaf).toBeVisible();
+    await expect(other).toHaveAttribute('aria-expanded', 'false');
+    await expect(row(page, '兼容性')).toHaveCount(0);
+
+    await deep.getByTestId('toggle').click();
+    await expect(leaf).toHaveCount(0);
+    await nudgeWithinHeading();
+    await highlight('滚动事件');
+    await expect(deep).toHaveAttribute('aria-expanded', 'false');
+    await replaceDeepHeading(deep);
+    await highlight('滚动事件');
+    await expect(deep).toHaveAttribute('aria-expanded', 'false');
+    await expect(leaf).toHaveCount(0);
+
+    await goTo('follow-child');
+    await highlight('事件监听');
+    await expect(deep).toBeVisible();
+    await expect(leaf).toHaveCount(0);
+    await goTo('follow-deep');
+    await highlight('滚动事件');
+    await expect(leaf).toBeVisible();
+
+    await depth(page, 1);
+    await expect(root).toHaveAttribute('aria-expanded', 'false');
+    await nudgeWithinHeading();
+    await highlight('工作原理');
+    await expect(child).toHaveCount(0);
+    await replaceDeepHeading(root);
+    await highlight('工作原理');
+    await expect(child).toHaveCount(0);
+    await goTo('follow-other');
+    await highlight('附录');
+    await expect(row(page, '兼容性')).toBeVisible();
+    await expect(root).toHaveAttribute('aria-expanded', 'false');
+
+    await roundSelector(page).click();
+    await roundOptions(page).last().click();
+    await highlight('其他入口');
+    await expect(row(page, '键盘操作')).toBeVisible();
+    await expect(root).toHaveCount(0);
+    await goTo('follow-child');
+    await highlight('事件监听');
+    await expect(deep).toBeVisible();
+    await expect(other).toHaveAttribute('aria-expanded', 'false');
   });
 }
 

@@ -29,6 +29,7 @@
   let jump = null;
   let timer = 0;
   let frame = 0;
+  let readingNavigated = false;
   let needsLayout = true;
   const events = new AbortController();
   const dock = api.createDockLayout(scheduleLayout);
@@ -55,6 +56,13 @@
 
   function scheduleReading() {
     if (!frame) frame = requestAnimationFrame(updateReading);
+  }
+
+  /** 将正文滚动和成功的大纲跳转合并到下一次阅读更新。重新排版和流式渲染也会
+   * 刷新高亮，但它们单独发生时不会启动自动展开。 */
+  function scheduleReadingFromNavigation() {
+    readingNavigated = true;
+    scheduleReading();
   }
 
   function scheduleLayout() {
@@ -86,7 +94,11 @@
 
   function createPanel() {
     const view = api.createPanel({
-      onDepth(depth) { savePreference('depth', depth); scheduleReading(); },
+      onDepth(depth) {
+        readingNavigated = false;
+        savePreference('depth', depth);
+        scheduleReading();
+      },
       onCollapsed: setCollapsed,
       onWidthChange,
       onSelectRound(element) {
@@ -98,17 +110,17 @@
         }
         // 页尾可能容不下回答置顶。用实际达到的滚动位置记住这次选择，下一次正文滚动后恢复跟随。
         jump = { element: null, answer: element, top: scrollRoot.scrollTop };
-        scheduleReading();
+        scheduleReadingFromNavigation();
       },
       onJump(element) {
-        if (!element.isConnected || !scrollRoot || !current?.element.contains(element)) {
+        if (!element.isConnected || !scrollRoot?.contains(element) || !current?.element.contains(element)) {
           refresh();
           return;
         }
         api.scrollToHeading(element, scrollRoot, api.getReadingLine(scrollRoot, main));
         // 页尾两个同名标题可能只能滚到同一个 scrollTop，保留刚点中的实际元素。
         jump = { element, answer: current.element, top: scrollRoot.scrollTop };
-        scheduleReading();
+        scheduleReadingFromNavigation();
       }
     });
     document.body.append(view.host);
@@ -164,6 +176,8 @@
       observer.takeRecords();
     }
     if (widthPreview) return;
+    const navigated = readingNavigated;
+    readingNavigated = false;
     const line = scrollRoot ? api.getReadingLine(scrollRoot, main) : 0;
     if (jump && (!roundByAnswer.has(jump.answer) || !scrollRoot || (jump.element && !jump.element.isConnected)
       || Math.abs(scrollRoot.scrollTop - jump.top) > 1)) jump = null;
@@ -178,7 +192,7 @@
         roots = [];
       }
       panel.setRounds(rounds, null);
-      panel.setOutline({ answer: null, roots, depth: preferences.depth, active: null });
+      panel.setOutline({ answer: null, roots, depth: preferences.depth, active: null, navigated: false });
       return;
     }
     panel.setRounds(rounds, roundByAnswer.get(answer.element));
@@ -192,7 +206,7 @@
       outlineDirty = false;
     }
     const active = jump?.element ?? api.pickHeading(roots, line, scrollRoot);
-    panel.setOutline({ answer: current.element, roots, depth: preferences.depth, active });
+    panel.setOutline({ answer: current.element, roots, depth: preferences.depth, active, navigated });
   }
 
   function hasHeading(nodes, element) {
@@ -225,8 +239,9 @@
       current = null;
       roots = [];
       jump = null;
+      readingNavigated = false;
       needsLayout = true;
-      panel?.setOutline({ answer: null, roots, depth: preferences.depth, active: null });
+      panel?.setOutline({ answer: null, roots, depth: preferences.depth, active: null, navigated: false });
     }
     main = nextMain;
     answers = api.findAnswers(main);
@@ -235,10 +250,11 @@
     roundByAnswer = next.byAnswer;
     const nextScroll = answers.length ? api.getScrollRoot(answers[0].element, main) : null;
     if (scrollRoot !== nextScroll) {
-      scrollTarget(scrollRoot)?.removeEventListener('scroll', scheduleReading);
+      scrollTarget(scrollRoot)?.removeEventListener('scroll', scheduleReadingFromNavigation);
       scrollRoot = nextScroll;
-      scrollTarget(scrollRoot)?.addEventListener('scroll', scheduleReading, { passive: true });
+      scrollTarget(scrollRoot)?.addEventListener('scroll', scheduleReadingFromNavigation, { passive: true });
       jump = null;
+      readingNavigated = false;
       needsLayout = true;
     }
     const chatPath = location.pathname === '/' || conversationPath.test(location.pathname);
@@ -310,7 +326,7 @@
     if (jump && event.deltaY && !event.ctrlKey && scrollRoot?.contains(event.target)
       && main?.contains(event.target) && !event.composedPath().includes(panel?.host)) {
       jump = null;
-      scheduleReading();
+      scheduleReadingFromNavigation();
     }
   }, {passive: true, signal: events.signal});
   window.addEventListener('resize', scheduleLayout, { signal: events.signal });
@@ -339,7 +355,7 @@
     events.abort();
     clearTimeout(timer);
     cancelAnimationFrame(frame);
-    scrollTarget(scrollRoot)?.removeEventListener('scroll', scheduleReading);
+    scrollTarget(scrollRoot)?.removeEventListener('scroll', scheduleReadingFromNavigation);
     dock.destroy();
     panel?.destroy();
     chrome.storage.onChanged.removeListener(onStorage);
