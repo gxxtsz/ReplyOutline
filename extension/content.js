@@ -19,6 +19,11 @@
   let answers = [];
   let rounds = [];
   let roundByAnswer = new Map();
+  let roundHistory = null;
+  let virtualWindow = null;
+  let historyConnected = false;
+  let historyTask = null;
+  let historyFeedback = null;
   let scrollRoot = null;
   let current = null;
   let roots = [];
@@ -92,6 +97,153 @@
     scheduleLayout();
   }
 
+  function readVirtualWindow() {
+    return api.findVirtualRounds(main, api.findAnswers(main));
+  }
+
+  /** 用户接管正文时停止扫描或定位，让其新的滚动位置优先。
+   * 点击菜单中的取消按钮会停止扫描，并允许恢复原阅读位置。 */
+  function cancelHistory(restore) {
+    if (!historyTask) return;
+    historyTask.cancelled = true;
+    historyTask.restore &&= restore;
+  }
+
+  /** 将本次操作与会话和滚动容器绑定。换页、切换会话或容器移除后，
+   * 尚未完成的扫描不得再滚动页面，也不得更新新会话的轮次索引。 */
+  function beginHistory(kind, snapshot) {
+    if (historyTask || !snapshot || !roundHistory || location.href !== url) return null;
+    const root = snapshot.scrollRoot;
+    const originalMain = main;
+    const originalUrl = location.href;
+    const top = root.scrollTop;
+    const key = roundByAnswer.get(current?.element);
+    const row = (snapshot.atEnd ? snapshot.rounds.at(-1) : snapshot.rounds.find(item => item.bottom > top))
+      ?? snapshot.rounds.find(item => item.key === key) ?? snapshot.rounds.at(-1);
+    const task = {kind, root, top, atEnd: snapshot.atEnd, anchor: row?.key, offset: row ? top - row.top : 0,
+      cancelled: false, restore: true, activeKey: key ?? row?.key ?? null, read: readVirtualWindow};
+    task.samePage = () => historyTask === task && originalMain === main && main?.isConnected
+      && root.isConnected && (root.contains(main) || main.contains(root)) && originalUrl === location.href;
+    task.valid = () => task.samePage() && !task.cancelled;
+    // 扫描或定位期间由扩展控制滚动。虚拟行的高度变化时，浏览器的自动锚定
+    // 可能把刚定位的视口拉回另一轮。结束时恢复网站原有的行内样式。
+    const anchor = root.style.getPropertyValue('overflow-anchor');
+    const priority = root.style.getPropertyPriority('overflow-anchor');
+    root.style.setProperty('overflow-anchor', 'none');
+    task.release = () => {
+      if (root.style.getPropertyValue('overflow-anchor') === 'none') {
+        if (anchor) root.style.setProperty('overflow-anchor', anchor, priority);
+        else root.style.removeProperty('overflow-anchor');
+      }
+    };
+    historyTask = task;
+    historyFeedback = null;
+    jump = null;
+    scheduleReading();
+    return task;
+  }
+
+  async function restoreHistoryPosition(task, entries) {
+    const canRestore = () => task.samePage() && task.restore;
+    if (!canRestore()) return;
+    const session = {...task, valid: canRestore};
+    if (task.atEnd) {
+      for (let attempt = 0; canRestore() && attempt < 3; attempt++) {
+        task.root.scrollTo({top: task.root.scrollHeight, behavior: 'instant'});
+        if ((await api.waitForHistoryWindow(session))?.atEnd) return;
+      }
+    }
+    const row = task.anchor && await api.locateHistoryRound(session, entries, task.anchor);
+    if (!canRestore()) return;
+    task.root.scrollTo({top: row ? row.top + task.offset : task.top, behavior: 'instant'});
+    await api.waitForHistoryWindow(session);
+  }
+
+  async function loadHistory() {
+    const initial = readVirtualWindow();
+    const task = beginHistory('loading', initial);
+    if (!task) return;
+    let entries = null;
+    try {
+      entries = await api.scanRoundHistory(task);
+      if (entries) {
+        // 扫描开始时已经见过的提问，也必须按原有次序出现在扫描结果中。
+        // 如果这段时间页面切换了分支，原窗口和新索引不能合并。
+        const positions = new Map(entries.map((entry, index) => [entry.key, index]));
+        const visible = initial.rounds.filter(row => row.key).map(row => positions.get(row.key));
+        if (visible.some((position, index) => position === undefined || (index && position <= visible[index - 1]))) entries = null;
+      }
+      await restoreHistoryPosition(task, entries ?? roundHistory?.entries() ?? []);
+      if (entries && task.valid() && !roundHistory.commit(entries)) entries = null;
+    } finally {
+      if (historyTask === task) {
+        task.release();
+        historyFeedback = !entries && !task.cancelled ? 'incomplete' : null;
+        historyTask = null;
+        refresh();
+      }
+    }
+  }
+
+  /** 按当前 DOM 中的实际回答定位，并保留用户刚选中的短回答。
+   * 到达页尾后多个目标可能具有相同的 scrollTop，仍按实际元素同步大纲。 */
+  function jumpToRound(element) {
+    const answer = answers.find(item => item.element === element);
+    if (url !== location.href || !scrollRoot || !api.scrollToAnswer(answer, scrollRoot, api.getReadingLine(scrollRoot, main))) {
+      refresh();
+      return false;
+    }
+    jump = {element: null, answer: element, top: scrollRoot.scrollTop};
+    scheduleReadingFromNavigation();
+    return true;
+  }
+
+  async function selectVirtualRound(key) {
+    if (historyTask || location.href !== url) return;
+    const snapshot = readVirtualWindow();
+    const task = beginHistory('locating', snapshot);
+    if (!task) return;
+    let target = null;
+    try {
+      for (let attempt = 0; task.valid() && attempt < 3; attempt++) {
+        const row = await api.locateHistoryRound(task, roundHistory.entries(), key, true);
+        if (!row?.answer || !task.valid()) break;
+        const answer = api.findAnswers(main).find(item => item.element === row.answer);
+        if (!api.scrollToAnswer(answer, task.root, api.getReadingLine(task.root, main))) continue;
+        const top = task.root.scrollTop;
+        const settled = await api.waitForHistoryWindow(task);
+        const mounted = settled?.rounds.find(item => item.key === key && item.answer);
+        if (task.valid() && mounted && Math.abs(task.root.scrollTop - top) <= 2) {
+          target = mounted.answer;
+          break;
+        }
+      }
+      if (!target) await restoreHistoryPosition(task, roundHistory?.entries() ?? []);
+    } finally {
+      if (historyTask === task) {
+        task.release();
+        historyFeedback = !target && !task.cancelled ? 'locateFailed' : null;
+        historyTask = null;
+        refresh();
+        if (target) {
+          jump = {element: null, answer: target, top: task.root.scrollTop};
+          scheduleReadingFromNavigation();
+        }
+      }
+    }
+  }
+
+  function showRounds(active, pending) {
+    if (!roundHistory) {
+      panel.setRounds(rounds, active);
+      return;
+    }
+    const state = historyTask?.kind ?? historyFeedback
+      ?? (historyConnected && roundHistory.isComplete() ? 'complete' : 'available');
+    panel.setRounds(rounds, null, {state, activeKey: historyTask?.activeKey ?? active
+      ?? rounds.find(round => round.prompt === pending)?.key ?? null});
+  }
+
   function createPanel() {
     const view = api.createPanel({
       onDepth(depth) {
@@ -101,18 +253,16 @@
       },
       onCollapsed: setCollapsed,
       onWidthChange,
-      onSelectRound(element) {
-        const answer = answers.find(item => item.element === element);
-        // 在页面替换分支与合并刷新之间，菜单里可能仍有旧项。只固定实际可定位的新回答。
-        if (url !== location.href || !scrollRoot || !api.scrollToAnswer(answer, scrollRoot, api.getReadingLine(scrollRoot, main))) {
-          refresh();
-          return;
-        }
-        // 页尾可能容不下回答置顶。用实际达到的滚动位置记住这次选择，下一次正文滚动后恢复跟随。
-        jump = { element: null, answer: element, top: scrollRoot.scrollTop };
-        scheduleReadingFromNavigation();
+      onHistoryAction() {
+        if (historyTask?.kind === 'loading') cancelHistory(true);
+        else if (!historyTask) void loadHistory();
+      },
+      onSelectRound(element, key) {
+        if (roundHistory && key) void selectVirtualRound(key);
+        else if (!historyTask) jumpToRound(element);
       },
       onJump(element) {
+        cancelHistory(false);
         if (!element.isConnected || !scrollRoot?.contains(element) || !current?.element.contains(element)) {
           refresh();
           return;
@@ -147,7 +297,8 @@
   /** 消息正文流式追加很频繁。只有提问的标签、来源元素或跳转目标改变时，才给面板新的列表快照。 */
   function sameRounds(first, second) {
     return first.length === second.length && first.every((item, i) =>
-      item.prompt === second[i].prompt && item.answer === second[i].answer && item.label === second[i].label);
+      item.prompt === second[i].prompt && item.answer === second[i].answer && item.label === second[i].label
+      && item.key === second[i].key && item.number === second[i].number && item.status === second[i].status);
   }
 
   function updateReading() {
@@ -176,13 +327,19 @@
       observer.takeRecords();
     }
     if (widthPreview) return;
+    // 加载过程会主动滚动正文，只更新菜单操作状态。结束后根据恢复的位置同步大纲。
+    if (historyTask) {
+      showRounds(null, null);
+      return;
+    }
     const navigated = readingNavigated;
     readingNavigated = false;
     const line = scrollRoot ? api.getReadingLine(scrollRoot, main) : 0;
     if (jump && (!roundByAnswer.has(jump.answer) || !scrollRoot || (jump.element && !jump.element.isConnected)
       || Math.abs(scrollRoot.scrollTop - jump.top) > 1)) jump = null;
     const lastRound = rounds.at(-1);
-    const pending = lastRound && !lastRound.answer ? lastRound.prompt : null;
+    const pending = lastRound && (roundHistory ? lastRound.status === 'pending' : !lastRound.answer)
+      ? lastRound.prompt : null;
     const answer = (jump && answers.find(item => item.element === jump.answer))
       || (scrollRoot && api.pickAnswer(answers, line, scrollRoot, pending));
     if (!answer) {
@@ -191,11 +348,11 @@
         current = null;
         roots = [];
       }
-      panel.setRounds(rounds, null);
+      showRounds(null, pending);
       panel.setOutline({ answer: null, roots, depth: preferences.depth, active: null, navigated: false });
       return;
     }
-    panel.setRounds(rounds, roundByAnswer.get(answer.element));
+    showRounds(roundByAnswer.get(answer.element), pending);
     const changed = current?.element !== answer.element;
     current = answer;
     if (outlineDirty || changed) {
@@ -235,6 +392,13 @@
       const previousPath = new URL(url).pathname;
       const firstConversation = previousPath === '/' && conversationPath.test(location.pathname);
       if (previousPath !== location.pathname && !firstConversation) narrowOpen = false;
+      cancelHistory(false);
+      historyTask?.release();
+      historyTask = null;
+      if (main !== nextMain || previousPath !== location.pathname) {
+        roundHistory = virtualWindow = historyFeedback = null;
+        historyConnected = false;
+      }
       url = location.href;
       current = null;
       roots = [];
@@ -245,10 +409,28 @@
     }
     main = nextMain;
     answers = api.findAnswers(main);
-    const next = api.findRounds(main, answers);
-    if (!sameRounds(rounds, next.rounds)) rounds = next.rounds;
-    roundByAnswer = next.byAnswer;
-    const nextScroll = answers.length ? api.getScrollRoot(answers[0].element, main) : null;
+    const rendered = api.findVirtualRounds(main, answers);
+    let next;
+    if (rendered) {
+      virtualWindow = rendered;
+      roundHistory ??= api.createRoundHistory();
+      if (!historyTask) {
+        historyConnected = roundHistory.update(rendered);
+        if (historyConnected && roundHistory.isComplete() && historyFeedback === 'incomplete') historyFeedback = null;
+        next = {rounds: roundHistory.list(rendered, historyConnected), byAnswer: rendered.byAnswer};
+      }
+    } else if (!roundHistory || !virtualWindow?.scrollRoot.isConnected
+      || !(virtualWindow.scrollRoot.contains(main) || main?.contains(virtualWindow.scrollRoot))) {
+      cancelHistory(false);
+      roundHistory = virtualWindow = historyFeedback = null;
+      historyConnected = false;
+      next = api.findRounds(main, answers);
+    }
+    if (next) {
+      if (!sameRounds(rounds, next.rounds)) rounds = next.rounds;
+      roundByAnswer = next.byAnswer;
+    }
+    const nextScroll = virtualWindow?.scrollRoot ?? (answers.length ? api.getScrollRoot(answers[0].element, main) : null);
     if (scrollRoot !== nextScroll) {
       scrollTarget(scrollRoot)?.removeEventListener('scroll', scheduleReadingFromNavigation);
       scrollRoot = nextScroll;
@@ -320,15 +502,30 @@
       'data-dil-response', 'data-d-component',
       'data-message-author-role', 'data-markdown-text-style', 'data-testid', 'data-chatgpt-selection-message-id',
       'data-chatgpt-search-unit-key', 'data-response-body', 'data-message-role', 'data-assistant-markdown-root',
-      'data-user-message-bubble', 'data-markdown-copy'] });
+      'data-user-message-bubble', 'data-markdown-copy', 'data-virtualized-turn', 'data-virtualized-turns-below',
+      'data-turn-key', 'data-content-search-turn-key', 'data-accepted-prompt-id', 'data-talvt-turn-state'] });
   // 滚到物理边界后继续转动滚轮也表示恢复阅读；此时浏览器可能不会再派发 scroll 事件。
   document.addEventListener('wheel', event => {
+    if (event.deltaY && !event.ctrlKey && scrollRoot?.contains(event.target)
+      && !event.composedPath().includes(panel?.host)) cancelHistory(false);
     if (jump && event.deltaY && !event.ctrlKey && scrollRoot?.contains(event.target)
       && main?.contains(event.target) && !event.composedPath().includes(panel?.host)) {
       jump = null;
       scheduleReadingFromNavigation();
     }
   }, {passive: true, signal: events.signal});
+  // 正文点击、滚动条和触摸操作表示用户已接管页面。菜单内的点击由面板自行处理。
+  for (const type of ['pointerdown', 'touchstart']) {
+    document.addEventListener(type, event => {
+      if (scrollRoot?.contains(event.target) && !event.composedPath().includes(panel?.host)) cancelHistory(false);
+    }, {capture: true, passive: true, signal: events.signal});
+  }
+  document.addEventListener('keydown', event => {
+    if (!historyTask) return;
+    if (event.key === 'Escape' && event.composedPath().includes(panel?.host)) cancelHistory(true);
+    else if (!event.composedPath().includes(panel?.host)
+      && ['Home', 'End', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', ' ', 'Enter'].includes(event.key)) cancelHistory(false);
+  }, {capture: true, signal: events.signal});
   window.addEventListener('resize', scheduleLayout, { signal: events.signal });
   window.addEventListener('pageshow', scheduleRefresh, { signal: events.signal });
   window.addEventListener('popstate', scheduleRefresh, { signal: events.signal });
@@ -350,6 +547,9 @@
     .finally(refresh);
 
   window.addEventListener('pagehide', event => {
+    cancelHistory(false);
+    historyTask?.release();
+    historyTask = null;
     if (event.persisted) return;
     observer.disconnect();
     events.abort();

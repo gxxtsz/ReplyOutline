@@ -13,6 +13,11 @@
   const userRole = '[data-message-author-role="user"],[data-message-role="user"]';
   const userBody = '[data-user-message-bubble],[data-markdown-text-style="user-message"]';
   const userMarker = [userRole, userBody, '[data-turn="user"]', '[data-chatgpt-search-unit-key$=":user"]'].join(',');
+  const conversation = '[data-thread-find-target="conversation"]';
+  const virtualTurn = '[data-virtualized-turn]';
+  const turnsBelow = '[data-virtualized-turns-below="true"]';
+  const turnKeyAttributes = ['data-turn-key', 'data-content-search-turn-key', 'data-accepted-prompt-id'];
+  const turnKeySelector = [...turnKeyAttributes.map(name => `[${name}]`), '[data-chatgpt-search-unit-key$=":user"]'].join(',');
   const headingSelector = 'h1,h2,h3,h4,h5,h6';
   const illustrationComponents = new Set(['card', 'box', 'row', 'grid', 'grid-item', 'table']);
   const titlebarSelector = 'header,[role="banner"],#page-header,#conversation-header-actions,[data-app-shell-main-titlebar],[data-testid="conversation-header"]';
@@ -54,7 +59,7 @@
   /** 查找当前可见的聊天主区域。兼容语义化 main、旧版会话容器和新版时间线。
    * @returns {HTMLElement|null} 找不到主区域时返回 null，由页面监听器等待挂载。 */
   function findMain() {
-    for (const selector of ['[data-thread-find-target="conversation"]', 'main,[role="main"]', '[data-app-action-timeline-scroll]']) {
+    for (const selector of [conversation, 'main,[role="main"]', '[data-app-action-timeline-scroll]']) {
       const region = [...document.querySelectorAll(selector)].find(visible);
       if (region) return region;
     }
@@ -220,6 +225,82 @@
     }
     while (index < prompts.length) addPrompt();
     return {rounds, byAnswer};
+  }
+
+  function readTurnKey(shell) {
+    // 外壳和已接受的提问使用同一轮次标识。搜索用的标识可能属于另一命名空间，
+    // 只有缺少正式的轮次标识时才采用搜索标识。正式标识互相冲突时等待重绘完成。
+    const keys = new Set();
+    const fallback = new Set();
+    for (const element of matching(shell, turnKeySelector)) {
+      if (!visibleIn(element, controls)) continue;
+      for (const name of turnKeyAttributes) {
+        const key = element.getAttribute(name)?.trim();
+        if (key) keys.add(key);
+      }
+      const searchKey = element.getAttribute('data-chatgpt-search-unit-key')?.trim();
+      if (searchKey?.endsWith(':user') && searchKey.length > ':user'.length) fallback.add(searchKey.slice(0, -':user'.length));
+    }
+    const candidates = keys.size ? keys : fallback;
+    return candidates.size === 1 ? candidates.values().next().value : null;
+  }
+
+  /** 读取 ChatGPT 虚拟会话列表当前挂载的窗口。行外壳同属一个偏移容器，按站点给出的顺序返回；
+   * 标识冲突或提问正文尚未挂载的行也要保留，调用方可据此等待重绘，避免把缺口当成连续历史。
+   * @param {HTMLElement|null} main findMain 返回的聊天主区。
+   * @param {Array<{element:HTMLElement,bodies:HTMLElement[]}>} answers findAnswers 返回的当前回答。
+   * @returns {{scrollRoot:HTMLElement,rounds:Array<{key:string|null,label:string,prompt:HTMLElement|null,answer:HTMLElement|null,pending:boolean,top:number,bottom:number}>,byAnswer:Map<HTMLElement,string>,atStart:boolean,atEnd:boolean}|null}
+   * 无可辨认的虚拟窗口时返回 null。top 和 bottom 是相对滚动内容起点的 CSS 像素坐标。
+   * prompt 是当前实际识别到的用户消息元素，answer 是同一外壳内的首个可定位回答。pending 只表示
+   * 已到真实页尾、已见该提问且尚未出现回答；未挂载正文的中间轮次不属于等待回答。
+   * byAnswer 只关联同一轮次外壳内的回答和经核对的用户提问标识。atStart 和 atEnd 为当前窗口的边界证据，
+   * 扫描方还需检查窗口连续性和边界是否稳定，才能确认目录覆盖整条当前会话。
+   */
+  function findVirtualRounds(main, answers) {
+    const scope = main && matching(main, conversation).find(node => visibleIn(node, controls));
+    if (!scope) return null;
+    const visibleShells = [...scope.querySelectorAll(virtualTurn)].filter(shell => visibleIn(shell, controls));
+    const lane = visibleShells[0]?.parentElement;
+    const marginTop = lane?.style.marginTop;
+    if (!marginTop?.endsWith('px') || visibleShells.some(shell => shell.parentElement !== lane)) return null;
+    // 同一窗口内短暂不可见的行也要保留。它没有可确认的提问时，索引扫描不能越过这一行。
+    const children = [...lane.children];
+    const firstShell = children.findIndex(shell => shell.matches(virtualTurn));
+    const lastShell = children.findLastIndex(shell => shell.matches(virtualTurn));
+    const shells = children.slice(firstShell, lastShell + 1)
+      .filter(shell => shell.matches(virtualTurn) || (visibleIn(shell, controls) && shell.offsetHeight > 0));
+
+    const scrollRoot = getScrollRoot(lane, scope);
+    const scrollTop = scrollRoot.scrollTop;
+    const docRoot = document.scrollingElement ?? document.documentElement;
+    const origin = scrollRoot === docRoot ? 0 : scrollRoot.getBoundingClientRect().top + scrollRoot.clientTop;
+    const atStart = scrollTop <= 2 && Math.abs(parseFloat(marginTop)) <= 0.5;
+    const atEnd = scrollTop + scrollRoot.clientHeight >= scrollRoot.scrollHeight - 2 && !scope.querySelector(turnsBelow);
+    const byShell = new Map();
+    const byAnswer = new Map();
+    const rounds = shells.map(shell => {
+      const key = shell.matches(virtualTurn) ? readTurnKey(shell) : null;
+      const prompt = matching(shell, userMarker).find(node => visibleIn(node, controls))
+        ?? matching(shell, '[data-accepted-prompt-id]').find(node => visibleIn(node, controls)) ?? null;
+      const rect = shell.getBoundingClientRect();
+      const round = {
+        key, label: prompt ? promptLabel(prompt) : '提问', prompt, answer: null, pending: false,
+        top: scrollTop + rect.top - origin, bottom: scrollTop + rect.bottom - origin
+      };
+      byShell.set(shell, round);
+      return round;
+    });
+    for (const {element} of answers) {
+      const round = byShell.get(element.closest(virtualTurn));
+      if (!round) continue;
+      round.answer ??= element;
+      if (round.key) byAnswer.set(element, round.key);
+    }
+    const last = rounds.at(-1);
+    if (atEnd && last.key && last.prompt && !last.answer) {
+      last.pending = !matching(shells.at(-1), marker).some(visible);
+    }
+    return {scrollRoot, rounds, byAnswer, atStart, atEnd};
   }
 
   function headingLabel(element) {
@@ -441,7 +522,7 @@
   }
 
   Object.assign(globalThis.ReplyOutline ??= {}, {
-    findMain, isChatSurface, findShareAnchor, titlebarSelector, findAnswers, findRounds, buildOutline,
+    findMain, isChatSurface, findShareAnchor, titlebarSelector, findAnswers, findRounds, findVirtualRounds, buildOutline,
     getScrollRoot, getReadingLine, pickAnswer, pickHeading, scrollToHeading, scrollToAnswer
   });
 })();

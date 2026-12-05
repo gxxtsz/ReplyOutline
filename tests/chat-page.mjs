@@ -154,3 +154,91 @@ export function chatPage({ scroll = 'inner', answers = firstQuestion + firstAnsw
         <div class="composer" id="thread-bottom-container"><form><div contenteditable="true" id="prompt-textarea" role="textbox" aria-label="消息">询问任何问题</div></form></div>
       </main></div></div><main hidden><article data-turn="assistant"><div class="markdown"><h1>过期会话</h1></div></article></main></body></html>`;
 }
+
+/**
+ * 模拟项目会话的虚拟时间线。滚动条覆盖完整会话，正文只挂载视口附近的几轮，
+ * 因此跳转到旧回答必须先移动滚动位置并等待目标节点重新挂载。
+ * @param {{gap?:boolean,missingRound?:number}} [options] gap 模拟整段无法挂载。
+ *   missingRound 指定哪个轮次只有占据原高度的空白占位元素，其前后仍有完整轮次。
+ * @returns {string} 包含 30 轮独立测试消息的页面 HTML，不读取真实会话。
+ */
+export function virtualizedChatPage({gap = false, missingRound = 0} = {}) {
+  const roundCount = 30;
+  const roundHeight = 300;
+  function roundMarkup(number, branch = false) {
+    const prefix = branch ? 'branch-' : '';
+    const key = prefix + 'prompt-' + number;
+    const prompt = [2, 29].includes(number) ? '相同的历史提问' : '历史提问 ' + number;
+    const label = branch ? '分支提问 ' + number : prompt;
+    const title = (branch ? '分支回答 ' : '历史回答 ') + number;
+    // 外壳、内容容器及已接受的提问共用轮次标识。提问与回答各自的搜索标识独立分配。
+    return `<div data-virtualized-turn data-turn-key="${key}" class="fixture-virtual-turn">
+      <div data-content-search-turn-key="${key}">
+        <div data-chatgpt-search-unit-key="${prefix}search-user-${number}:user" data-accepted-prompt-id="${key}">
+          <div data-user-message-bubble data-user-message-has-prompt>${label}</div>
+        </div>
+        <div data-chatgpt-search-unit-key="${prefix}answer-${number}:assistant" id="fixture-${prefix}answer-${number}">
+          <div data-response-body><h2>${title}</h2><p>用于核对虚拟时间线的跳转目标。</p></div>
+        </div>
+      </div>
+    </div>`;
+  }
+  const rounds = Array.from({length:roundCount}, (_, index) => {
+    const number = index + 1;
+    if (number === missingRound || (gap && number >= 11 && number <= 19)) {
+      return '<div class="fixture-virtual-turn"></div>';
+    }
+    return roundMarkup(number);
+  });
+  const branch = [28, 29, 30].map(number => roundMarkup(number, true));
+  const shell = '<div id="fixture-history"><div id="fixture-window"><div id="fixture-mounted"></div></div></div>';
+  return chatPage({answers:shell, toolbar:true})
+    .replace('<main>', '<main data-app-action-timeline-scroll>')
+    .replace('id="thread"', 'id="thread" data-thread-find-target="conversation"')
+    .replace('</head>', `<style>
+      [data-app-action-timeline-scroll] { overflow-anchor:none }
+      #thread { padding-block:0 }
+      #fixture-history { height:${roundCount * roundHeight}px }
+      #fixture-history, #fixture-window { display:flow-root }
+      .fixture-virtual-turn { height:${roundHeight}px; padding-block:18px }
+    </style></head>`)
+    .replace('</body>', `<script>
+      const fixtureRounds = ${JSON.stringify(rounds)};
+      const fixtureHeight = ${roundHeight};
+      const scrollRoot = document.querySelector('[data-app-action-timeline-scroll]');
+      const thread = document.querySelector('#thread');
+      const historyElement = document.querySelector('#fixture-history');
+      const windowElement = document.querySelector('#fixture-window');
+      const mounted = document.querySelector('#fixture-mounted');
+      let windowEnd = fixtureRounds.length;
+      let lastStart = -1;
+      function mountFixtureWindow() {
+        const firstVisible = Math.floor((scrollRoot.scrollTop - thread.offsetTop) / fixtureHeight);
+        const start = Math.max(0, firstVisible - 2);
+        if (start === lastStart) return;
+        lastStart = start;
+        const end = Math.min(windowEnd, start + 7);
+        if (end < windowEnd) windowElement.setAttribute('data-virtualized-turns-below', 'true');
+        else windowElement.removeAttribute('data-virtualized-turns-below');
+        mounted.style.marginTop = start * fixtureHeight + 'px';
+        mounted.innerHTML = fixtureRounds.slice(start, end).join('');
+      }
+      // 尚未挂载后续历史时，站点可能暂时缩短整个滚动区，并去掉下方占位标记。
+      window.setFixtureWindowEnd = (end = fixtureRounds.length) => {
+        windowEnd = end;
+        historyElement.style.height = end * fixtureHeight + 'px';
+        if (end < fixtureRounds.length) scrollRoot.scrollTop = scrollRoot.scrollHeight;
+        lastStart = -1;
+        mountFixtureWindow();
+      };
+      // 会话地址和共同历史都不变，模拟编辑旧提问后站点切换当前可见分支。
+      window.replaceFixtureBranch = () => {
+        fixtureRounds.splice(27, 3, ...${JSON.stringify(branch)});
+        lastStart = -1;
+        mountFixtureWindow();
+      };
+      scrollRoot.addEventListener('scroll', mountFixtureWindow);
+      scrollRoot.scrollTop = scrollRoot.scrollHeight;
+      mountFixtureWindow();
+    </script></body>`);
+}

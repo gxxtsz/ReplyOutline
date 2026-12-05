@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { chromium } from 'playwright';
 import { expect } from 'playwright/test';
-import { chatPage, firstAnswer, nativeChatHeader, noHeadings, searchAnswer, sharePage, shellPage, welcomeArea } from './chat-page.mjs';
+import { chatPage, firstAnswer, nativeChatHeader, noHeadings, searchAnswer, sharePage, shellPage, virtualizedChatPage, welcomeArea } from './chat-page.mjs';
 
 const channel = process.env.REPLY_OUTLINE_BROWSER || 'chromium';
 const extension = fileURLToPath(new URL('../extension', import.meta.url));
@@ -394,6 +394,134 @@ test('项目轮次读取提问气泡、纯附件和待回答状态，隐藏分�
   assert.equal(await main.evaluate(el => el.scrollHeight - el.clientHeight), 0);
   await expect(button).toHaveAccessibleName(/还有问题.*等待回答/);
   await expect(page.getByTestId('empty')).toHaveText('等待回答');
+});
+
+test('虚拟轮次补齐历史后恢复阅读、跳到未挂载的同名提问并排除旧分支', async t => {
+  const page = await openChat(t, {html:virtualizedChatPage()});
+  const button = roundSelector(page);
+  const options = roundOptions(page);
+  const historyAction = page.getByTestId('round-history-action');
+  const scrollRoot = page.locator('[data-app-action-timeline-scroll]');
+  const originalTop = await scrollRoot.evaluate(el => el.scrollTop);
+  assert.ok(originalTop > 7000, '夹具应从长会话页尾开始');
+  await expect(row(page, '历史回答 30')).toBeVisible();
+  await expect(button).toContainText('历史提问 30');
+  await expect(button).not.toContainText(/第\s*\d+\s*轮/);
+  await button.click();
+  await expect(options).toHaveCount(5);
+  await expect(options.first()).toContainText('历史提问 26');
+  await expect(options.first()).not.toContainText(/第\s*\d+\s*轮/);
+  await expect(options.last()).not.toContainText(/第\s*\d+\s*轮/);
+  await expect(historyAction).toHaveAccessibleName('加载历史轮次');
+  await historyAction.click();
+
+  await expect(options).toHaveCount(30, {timeout:15000});
+  await expect(historyAction).toBeHidden();
+  await expect.poll(() => scrollRoot.evaluate(el => el.scrollTop)).toBe(originalTop);
+  await expect(row(page, '历史回答 30')).toBeVisible();
+  await expect(options.first()).toContainText('第 1 轮 · 历史提问 1');
+  await expect(options.nth(1)).toContainText('第 2 轮 · 相同的历史提问');
+  await expect(options.nth(28)).toContainText('第 29 轮 · 相同的历史提问');
+  await expect(options.last()).toContainText('第 30 轮 · 历史提问 30');
+  await expect(options.last()).toHaveAttribute('aria-checked', 'true');
+
+  await expect(page.locator('#fixture-answer-2')).toHaveCount(0);
+  await options.nth(1).click();
+  await expect(row(page, '历史回答 2')).toBeVisible();
+  await expect(page.locator('#fixture-answer-2 h2')).toBeInViewport();
+  await expect(button).toContainText('第 2 轮 · 相同的历史提问');
+  await button.click();
+  await expect(options).toHaveCount(30);
+  await expect(options.nth(1)).toHaveAttribute('aria-checked', 'true');
+  await expect(options.nth(28)).toHaveAttribute('aria-checked', 'false');
+
+  // 同一会话地址更换尾部提问及回答；菜单不得保留旧分支的历史记录。
+  await scrollRoot.evaluate(el => el.scrollTop = el.scrollHeight);
+  await expect(row(page, '历史回答 30')).toBeVisible();
+  await page.evaluate(() => window.replaceFixtureBranch());
+  await expect(row(page, '分支回答 30')).toBeVisible();
+  await expect(options.last()).toContainText('分支提问 30');
+  await expect(roundMenu(page)).not.toContainText('历史提问 30');
+
+  // 新会话可继承同一批提问标识。沿用当前滚动窗口，验证缓存按会话重置。
+  await page.evaluate(() => {
+    history.pushState({}, '', '/c/another-virtualized-thread');
+    window.replaceFixtureBranch();
+  });
+  await expect(options).toHaveCount(5);
+  await expect(options.last()).toContainText('分支提问 30');
+  await expect(button).not.toContainText(/第\s*\d+\s*轮/);
+  await expect(historyAction).toHaveAccessibleName('加载历史轮次');
+});
+
+test('虚拟时间线提前到达页尾时保留已确认的后续轮次', async t => {
+  const page = await openChat(t, {html:virtualizedChatPage()});
+  const scrollRoot = page.locator('[data-app-action-timeline-scroll]');
+  const historyAction = page.getByTestId('round-history-action');
+  const options = roundOptions(page);
+  await roundSelector(page).click();
+  await historyAction.click();
+  await expect(options).toHaveCount(30, {timeout:15000});
+  await expect(historyAction).toBeHidden();
+
+  await page.evaluate(() => window.setFixtureWindowEnd(25));
+  await expect.poll(() => scrollRoot.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThanOrEqual(2);
+  await expect(page.locator('[data-virtualized-turns-below]')).toHaveCount(0);
+  await expect(row(page, '历史回答 25')).toBeVisible();
+  await expect(page.locator('#fixture-answer-30')).toHaveCount(0);
+  await expect(options).toHaveCount(30);
+  await expect(options.last()).toContainText('第 30 轮 · 历史提问 30');
+  await expect(historyAction).toHaveAccessibleName('加载历史轮次');
+
+  await historyAction.click();
+  await expect(page.getByTestId('round-history-status')).toContainText('历史轮次未补齐', {timeout:15000});
+  await expect(options).toHaveCount(30);
+  await expect(options.last()).toContainText('第 30 轮 · 历史提问 30');
+
+  await page.evaluate(() => window.setFixtureWindowEnd());
+  await expect(page.locator('#fixture-answer-30')).toHaveCount(0);
+  await options.last().click();
+  await expect(row(page, '历史回答 30')).toBeVisible();
+  await expect(page.locator('#fixture-answer-30 h2')).toBeInViewport();
+  await expect(roundSelector(page)).toContainText('第 30 轮 · 历史提问 30');
+});
+
+test('虚拟时间线取消加载会恢复阅读位置，存在无重叠缺口时仍不编号', async t => {
+  const page = await openChat(t, {html:virtualizedChatPage({gap:true})});
+  const scrollRoot = page.locator('[data-app-action-timeline-scroll]');
+  const originalTop = await scrollRoot.evaluate(el => el.scrollTop);
+  const historyAction = page.getByTestId('round-history-action');
+  const status = page.getByTestId('round-history-status');
+  const options = roundOptions(page);
+  await roundSelector(page).click();
+  await historyAction.click();
+  await expect(status).toContainText('正在加载历史轮次');
+  await expect(historyAction).toHaveAccessibleName('取消加载');
+  await historyAction.click();
+  await expect(historyAction).toHaveAccessibleName('加载历史轮次');
+  await expect.poll(() => scrollRoot.evaluate(el => el.scrollTop)).toBe(originalTop);
+  await expect(options.last()).toContainText('历史提问 30');
+  await expect(options.last()).not.toContainText(/第\s*\d+\s*轮/);
+
+  await historyAction.click();
+  await expect(status).toContainText('历史轮次未补齐', {timeout:15000});
+  await expect(historyAction).toHaveAccessibleName('加载历史轮次');
+  await expect.poll(() => scrollRoot.evaluate(el => el.scrollTop)).toBe(originalTop);
+  await expect(options.last()).toContainText('历史提问 30');
+  await expect(options.last()).not.toContainText(/第\s*\d+\s*轮/);
+});
+
+test('虚拟时间线中仅一轮保留占位时不把前后轮次合成完整历史', async t => {
+  const page = await openChat(t, {html:virtualizedChatPage({missingRound:15})});
+  const scrollRoot = page.locator('[data-app-action-timeline-scroll]');
+  const originalTop = await scrollRoot.evaluate(el => el.scrollTop);
+  const historyAction = page.getByTestId('round-history-action');
+  await roundSelector(page).click();
+  await historyAction.click();
+  await expect(page.getByTestId('round-history-status')).toContainText('历史轮次未补齐', {timeout:15000});
+  await expect.poll(() => scrollRoot.evaluate(el => el.scrollTop)).toBe(originalTop);
+  await expect(roundOptions(page)).toHaveCount(5);
+  await expect(roundMenu(page)).not.toContainText(/第\s*\d+\s*轮/);
 });
 
 test('200px 面板的长提问菜单支持键盘并与层级菜单互斥，Esc 先关菜单', async t => {

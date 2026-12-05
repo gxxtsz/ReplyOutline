@@ -196,8 +196,9 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .menu button:hover, .menu button:focus-visible { background: var(--button-hover); }
 
 .round-picker {
+  position: relative;
   flex: none;
-  height: 38px;
+  min-height: 38px;
   padding: 4px 7px 5px 9px;
   border-block-end: 1px solid var(--line);
 }
@@ -219,14 +220,31 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
   white-space: nowrap;
 }
 .round-status { flex: none; color: var(--muted); font-size: 11px; }
+.round-history-status {
+  margin: 0 5px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+.round-history-status:empty { position: absolute; }
 .round-menu {
-  inset: 77px 7px auto 9px;
+  inset: calc(100% - 4px) 7px auto 9px;
   min-width: 0;
-  max-height: min(320px, calc(100% - 82px));
+  max-height: min(320px, calc(100cqh - 82px));
   overflow-x: hidden;
   outline: none;
   scrollbar-width: thin;
   scrollbar-color: var(--line) transparent;
+}
+.round-picker:has(.round-history-status:not(:empty)) .round-menu {
+  max-height: min(320px, calc(100cqh - 98px));
+}
+.round-menu .round-history-action {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--raised);
+  color: var(--focus);
 }
 .round-menu button { gap: 6px; }
 .round-menu button:disabled { color: var(--muted); background: transparent; cursor: default; }

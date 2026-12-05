@@ -8,7 +8,7 @@
   "content_scripts": [{
     "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
     "css": ["layout.css"],
-    "js": ["page.js", "panel.js", "layout.js", "content.js"],
+    "js": ["page.js", "history.js", "panel.js", "layout.js", "content.js"],
     "run_at": "document_idle"
   }],
   "web_accessible_resources": [{

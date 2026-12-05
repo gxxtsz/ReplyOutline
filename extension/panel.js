@@ -22,15 +22,18 @@
    *   1～6 表示标题树的默认可见层数。重复选当前值也触发，以便重置手动和临时展开。
    * @param {(collapsed:boolean)=>void} callbacks.onCollapsed 请求展开或收起；最终状态由 setLayout 回传。
    * @param {(heading:HTMLElement)=>void} callbacks.onJump 点击标题或按回车时，传入回答中的原始标题元素。
-   * @param {(answer:HTMLElement)=>void} callbacks.onSelectRound 用户选择已有回答的一轮时，
-   *   传入本轮的实际回答元素。当前阅读位置、对应的标题树和轮次选择由控制器同步。
+   * @param {(answer:HTMLElement|null,key?:string)=>void} callbacks.onSelectRound 用户选择轮次时，
+   *   普通会话传入回答元素，虚拟列表额外传入稳定的轮次标识。可定位的旧回答尚未挂载时，
+   *   answer 为 null，由控制器根据 key 补载并核对目标，再同步阅读位置和标题树。
+   * @param {()=>void} [callbacks.onHistoryAction] 点击历史按钮时触发。控制器根据当前状态
+   *   开始或取消扫描，并通过 setRounds 回传扫描状态和已确认的轮次。
    * @param {(width:number,phase:'preview'|'commit'|'cancel')=>void} callbacks.onWidthChange
    *   width 是当前模式允许范围内的 CSS 像素宽度。拖动中传 preview；松手或方向键调整
    *   传 commit；中断时传 cancel，控制器丢弃临时预览并忽略该宽度。
    * @returns {{host:HTMLElement,placeHost:Function,setLayout:Function,setWidth:Function,setRounds:Function,setOutline:Function,cancelResize:Function,destroy:Function}}
    *   host 为带开放 Shadow DOM 的宿主；destroy 会解绑页面监听器并移除宿主。
    */
-  api.createPanel = function createPanel({onDepth, onCollapsed, onJump, onSelectRound, onWidthChange}) {
+  api.createPanel = function createPanel({onDepth, onCollapsed, onJump, onSelectRound, onHistoryAction, onWidthChange}) {
     const host = document.createElement('div');
     host.id = 'reply-outline';
     // 扩展样式加载之前隐藏宿主，避免未排版的控件短暂挤占 ChatGPT 正文。
@@ -62,10 +65,14 @@
         </header>
         <div class="round-picker" hidden>
           <button type="button" class="round-selector" data-testid="round-selector" aria-haspopup="menu" aria-expanded="false" aria-controls="round-menu">
-            <span class="round-text"></span><span class="round-status" hidden>等待回答</span>${icon('down')}
+            <span class="round-text"></span><span class="round-status" hidden></span>${icon('down')}
           </button>
+          <p class="round-history-status" data-testid="round-history-status" role="status"></p>
+          <div class="menu round-menu" id="round-menu" data-testid="round-menu" role="menu" aria-label="选择问答轮次" tabindex="-1" hidden>
+            <button type="button" class="round-history-action" data-testid="round-history-action" role="menuitem" tabindex="-1" hidden></button>
+            <div class="round-items" role="none"></div>
+          </div>
         </div>
-        <div class="menu round-menu" id="round-menu" data-testid="round-menu" role="menu" aria-label="选择问答轮次" tabindex="-1" hidden></div>
         <div class="body">
           <div class="tree" role="tree" aria-label="回答大纲"></div>
           <p class="empty" data-testid="empty" role="status"></p>
@@ -87,6 +94,9 @@
     const roundText = roundButton.querySelector('.round-text');
     const roundStatus = roundButton.querySelector('.round-status');
     const roundMenu = frame.querySelector('#round-menu');
+    const roundItems = roundMenu.querySelector('.round-items');
+    const historyAction = roundMenu.querySelector('.round-history-action');
+    const historyStatus = roundPicker.querySelector('.round-history-status');
     const launcher = frame.querySelector('.launcher');
     const collapse = frame.querySelector('.collapse');
     const menuItems = [];
@@ -95,6 +105,8 @@
     let openedMenu = null;
     let rounds = [];
     let activeRoundAnswer = null;
+    let activeRoundKey = null;
+    let historyState;
     let selectedRoundIndex = -1;
     let answer = null;
     let roots = [];
@@ -148,8 +160,10 @@
     }
 
     function revealMenuItem(popup, item) {
+      if (item === historyAction) return;
+      const stickyHeight = popup === roundMenu && !historyAction.hidden ? historyAction.offsetHeight : 0;
       const top = item.offsetTop;
-      if (top < popup.scrollTop) popup.scrollTop = top;
+      if (top < popup.scrollTop + stickyHeight) popup.scrollTop = top - stickyHeight;
       else if (top + item.offsetHeight > popup.scrollTop + popup.clientHeight) {
         popup.scrollTop = top + item.offsetHeight - popup.clientHeight;
       }
@@ -163,7 +177,7 @@
         popup.hidden = false;
         button.setAttribute('aria-expanded', 'true');
         const checked = popup.querySelector('[aria-checked="true"]');
-        const first = checked ? (checked.disabled ? null : checked) : popup.querySelector('button:enabled');
+        const first = checked ? (checked.disabled ? null : checked) : popup.querySelector('button:enabled:not([hidden])');
         (first ?? popup).focus({preventScroll: true});
         const visible = checked ?? first;
         if (visible) revealMenuItem(popup, visible);
@@ -180,7 +194,7 @@
         if (event.key === 'Escape') {
           closeMenu(true);
         } else {
-          const items = [...popup.querySelectorAll('button:enabled')];
+          const items = [...popup.querySelectorAll('button:enabled:not([hidden])')];
           if (!items.length) return;
           const index = items.indexOf(shadow.activeElement);
           let next;
@@ -215,7 +229,28 @@
     }
 
     function roundLabel(round, index) {
-      return '第 ' + (index + 1) + ' 轮 · ' + (round.label || '提问');
+      const number = historyState === undefined ? index + 1 : round.number;
+      const label = round.label || '提问';
+      return number == null ? label : '第 ' + number + ' 轮 · ' + label;
+    }
+
+    function roundStatusText(round) {
+      if (round.status === 'unmounted') return '未加载';
+      if (round.status === 'unavailable') return '暂不可定位';
+      return round.answer ? '' : '等待回答';
+    }
+
+    function setHistoryState(nextState) {
+      const messages = {
+        loading: '正在加载历史轮次…',
+        incomplete: '历史轮次未补齐',
+        locating: '正在定位轮次…',
+        locateFailed: '暂时无法定位这轮',
+      };
+      historyState = nextState;
+      historyAction.hidden = !['available', 'incomplete', 'loading', 'locateFailed'].includes(nextState);
+      historyAction.textContent = nextState === 'loading' ? '取消加载' : '加载历史轮次';
+      historyStatus.textContent = messages[nextState] ?? '';
     }
 
     function createRoundItem(index) {
@@ -229,78 +264,93 @@
       label.className = 'round-text';
       const status = document.createElement('span');
       status.className = 'round-status';
-      status.textContent = '等待回答';
       item.append(label, status);
-      roundMenu.append(item);
+      roundItems.append(item);
       return item;
     }
 
     /**
      * 同步按会话顺序排列的提问及其回答，以及当前阅读的那一轮。
-     * @param {Array<{prompt:HTMLElement|null,label:string,answer:HTMLElement|null}>} nextRounds
-     *   prompt、answer 为页面元素。label 是完整的提问摘要，用纯文本展示。尚未生成回答
-     *   的轮次保留在列表内并禁用跳转。仅变更阅读位置时，请复用上一份列表引用。
-     * @param {HTMLElement|null} activeAnswerElement 当前回答的元素。没有活动回答时显示
-     *   最近的待回答轮；若全部已有回答则显示首轮。空列表隐藏整行并关闭轮次菜单。
+     * @param {Array<{prompt:HTMLElement|null,label:string,answer:HTMLElement|null,key?:string,number?:number|null,status?:'ready'|'pending'|'unmounted'|'unavailable'}>} nextRounds
+     *   prompt、answer 为当前挂载的页面元素。label 是用纯文本展示的提问摘要。虚拟列表
+     *   使用稳定的 key 保持焦点，number 为确认的从一开始的轮号，null 表示只显示摘要。
+     *   ready 可直接跳转，pending 等待回答，unmounted 可请求控制器补载，unavailable 暂无定位依据。
+     *   仅变更阅读位置时，请复用上一份列表引用。
+     * @param {HTMLElement|null} activeAnswerElement 普通列表当前回答元素。未传活动轮时，
+     *   优先显示最近的待回答轮，随后回退到首轮。
+     * @param {{activeKey:string|null,state:'available'|'loading'|'complete'|'incomplete'|'locating'|'locateFailed'}} [history]
+     *   虚拟列表的活动轮标识及操作状态。available 可开始补齐，loading 可取消，complete 表示已补齐，
+     *   incomplete 可再次尝试，locating 正在定位回答，locateFailed 表示当前无法定位。
      */
-    function setRounds(nextRounds, activeAnswerElement) {
-      const changed = rounds !== nextRounds;
-      if (!changed && activeRoundAnswer === activeAnswerElement) return;
+    function setRounds(nextRounds, activeAnswerElement, history) {
+      const changed = rounds !== nextRounds || (historyState === undefined) !== (history === undefined);
+      const stateChanged = historyState !== history?.state;
+      const activeKey = history?.activeKey ?? null;
+      if (!changed && !stateChanged && activeRoundAnswer === activeAnswerElement && activeRoundKey === activeKey) return;
       const popupOpen = !roundMenu.hidden;
       const focus = shadow.activeElement;
       const focusIndex = popupOpen && focus?.dataset.roundIndex !== undefined
         ? Number(focus.dataset.roundIndex) : -1;
       const focusedRound = rounds[focusIndex];
-      const scroll = changed && popupOpen ? roundMenu.scrollTop : 0;
-      roundMenu.children[selectedRoundIndex]?.setAttribute('aria-checked', 'false');
+      const scroll = roundMenu.scrollTop;
+      roundItems.children[selectedRoundIndex]?.setAttribute('aria-checked', 'false');
       rounds = nextRounds;
       activeRoundAnswer = activeAnswerElement;
-      roundPicker.hidden = !rounds.length;
-      if (!rounds.length) {
+      activeRoundKey = activeKey;
+      if (stateChanged) setHistoryState(history?.state);
+      roundPicker.hidden = !rounds.length && history === undefined;
+      if (roundPicker.hidden) {
         selectedRoundIndex = -1;
         if (popupOpen) closeMenu();
-        roundMenu.replaceChildren();
-        if (focus === roundButton || focus === roundMenu || focusedRound) depthButton.focus({preventScroll: true});
+        roundItems.replaceChildren();
+        if (focus === roundButton || focus === roundMenu || focus === historyAction || focusedRound) depthButton.focus({preventScroll: true});
         return;
       }
 
       if (changed) {
         rounds.forEach((round, index) => {
-          const item = roundMenu.children[index] ?? createRoundItem(index);
+          const item = roundItems.children[index] ?? createRoundItem(index);
           const label = roundLabel(round, index);
+          const status = roundStatusText(round);
           if (item.firstElementChild.textContent !== label) item.firstElementChild.textContent = label;
-          item.lastElementChild.hidden = Boolean(round.answer);
-          item.disabled = !round.answer;
-          item.title = round.answer ? label : label + '（等待回答）';
+          if (item.lastElementChild.textContent !== status) item.lastElementChild.textContent = status;
+          item.lastElementChild.hidden = !status;
+          item.disabled = !round.answer && round.status !== 'unmounted';
+          item.title = status ? label + '（' + status + '）' : label;
         });
-        while (roundMenu.children.length > rounds.length) roundMenu.lastElementChild.remove();
+        while (roundItems.children.length > rounds.length) roundItems.lastElementChild.remove();
       }
-      const index = activeAnswerElement
-        ? rounds.findIndex(round => round.answer === activeAnswerElement)
-        : rounds.findLastIndex(round => !round.answer);
-      selectedRoundIndex = Math.max(0, index);
-      const selected = rounds[selectedRoundIndex];
-      const item = roundMenu.children[selectedRoundIndex];
-      item.setAttribute('aria-checked', 'true');
-      roundText.textContent = roundLabel(selected, selectedRoundIndex);
-      roundStatus.hidden = Boolean(selected.answer);
-      roundButton.title = item.title;
-      roundButton.setAttribute('aria-label', item.title);
+      const index = rounds.findIndex(round => (activeKey && round.key === activeKey)
+        || (activeAnswerElement && round.answer === activeAnswerElement));
+      const fallback = activeKey || activeAnswerElement ? -1
+        : rounds.findLastIndex(round => round.status === 'pending' || (round.status === undefined && !round.answer));
+      selectedRoundIndex = rounds.length ? Math.max(0, index < 0 ? fallback : index) : -1;
+      const item = roundItems.children[selectedRoundIndex];
+      item?.setAttribute('aria-checked', 'true');
+      roundText.textContent = item?.firstElementChild.textContent ?? '历史轮次';
+      roundStatus.textContent = item?.lastElementChild.textContent ?? '';
+      roundStatus.hidden = !roundStatus.textContent;
+      roundButton.title = item?.title ?? roundText.textContent;
+      roundButton.setAttribute('aria-label', roundButton.title);
 
-      if (popupOpen && changed) {
-        // 通常是末尾追加，已有按钮和焦点都原样保留。分支替换可能挪动轮序，
-        // 用同一提问或回答找回键盘所在项，避免自动跟到新消息或滚回菜单顶部。
+      if (popupOpen && (changed || stateChanged)) {
+        // 优先用跨挂载保留的轮次标识找回键盘焦点。普通列表继续依靠提问或回答元素。
+        let target;
         if (focusedRound) {
-          const moved = rounds.findIndex(round => (focusedRound.answer && round.answer === focusedRound.answer)
-            || (focusedRound.prompt && round.prompt === focusedRound.prompt));
+          const moved = rounds.findIndex(round => focusedRound.key ? round.key === focusedRound.key
+            : (focusedRound.answer && round.answer === focusedRound.answer) || (focusedRound.prompt && round.prompt === focusedRound.prompt));
           const position = moved < 0 ? Math.min(focusIndex, rounds.length - 1) : moved;
-          const target = roundMenu.children[position];
-          if (target.disabled) roundMenu.focus({preventScroll: true});
-          else if (target !== shadow.activeElement) target.focus({preventScroll: true});
-        } else if (focus === roundMenu && !item.disabled) {
-          item.focus({preventScroll: true});
+          target = roundItems.children[position];
+        } else if (focus === roundMenu || (focus === historyAction && historyAction.hidden)) {
+          target = item;
         }
-        roundMenu.scrollTop = scroll;
+        if (target && !target.disabled) {
+          if (target !== shadow.activeElement) target.focus({preventScroll: true});
+          roundMenu.scrollTop = scroll;
+          revealMenuItem(roundMenu, target);
+        } else if (focusedRound || (focus === historyAction && historyAction.hidden)) {
+          roundMenu.focus({preventScroll: true});
+        }
       }
     }
 
@@ -322,12 +372,13 @@
     setDepthText();
     bindMenu(depthButton, menu);
     bindMenu(roundButton, roundMenu);
-    roundMenu.addEventListener('click', event => {
+    historyAction.addEventListener('click', () => onHistoryAction?.(), listener);
+    roundItems.addEventListener('click', event => {
       const item = event.target.closest('button');
       const round = item && rounds[Number(item.dataset.roundIndex)];
-      if (!round?.answer || item.disabled) return;
+      if (!round || item.disabled) return;
       closeMenu(true);
-      onSelectRound(round.answer);
+      onSelectRound(round.answer, round.key);
     }, listener);
     document.addEventListener('pointerdown', event => {
       if (!openedMenu && !launcherHadFocus) return;
